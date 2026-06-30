@@ -510,7 +510,8 @@ You are an AI assistant with access to long-term memory.
         user_text: Optional[str] = None, 
         user_image_path_or_url: Optional[str] = None,
         timestamp: Optional[datetime] = None,
-        role: Optional[str] = None
+        role: Optional[str] = None,
+        record_assistant_response: bool = True,
     ) -> str:
         """Main chat interface"""
         # 1. write user message to RawStore first
@@ -554,12 +555,13 @@ You are an AI assistant with access to long-term memory.
         # ]
         self.chat_messages = result['messages']
         
-        # 5. Store assistant response
-        self.raw_store.append(RawMessage(
-            msg_id=None,
-            timestamp=timestamp or datetime.now(),
-            role="assistant",
-            text=result["response"]
-        ))
+        # 5. Store assistant response unless this is an offline replay turn.
+        if record_assistant_response:
+            self.raw_store.append(RawMessage(
+                msg_id=None,
+                timestamp=timestamp or datetime.now(),
+                role="assistant",
+                text=result["response"]
+            ))
         
         return result["response"]

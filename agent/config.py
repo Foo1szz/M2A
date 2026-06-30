@@ -77,7 +77,8 @@ class MultimodalEmbeddingConfig:
 @dataclass
 class MemoryManagerConfig:
     context_window: int = 5
-    max_iteration: int = 5
+    max_iteration: int = 15
+    max_supervisor_retries: int = 2
 
 
 @dataclass

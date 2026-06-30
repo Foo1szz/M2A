@@ -70,10 +70,20 @@ class SemanticStore:
         memory_schema.add_field(field_name="image_caption", datatype=DataType.VARCHAR, max_length=1000, enable_analyzer=True, description="image caption")
         memory_schema.add_field(field_name="image_path", datatype=DataType.VARCHAR, max_length=100)
         memory_schema.add_field(field_name="evidence_ids", datatype=DataType.VARCHAR, max_length=1000, enable_analyzer=True)
+        memory_schema.add_field(field_name="placeholder_dense", datatype=DataType.FLOAT_VECTOR, dim=1)
+
+        memory_index_params = db.prepare_index_params()
+        memory_index_params.add_index(
+            field_name="placeholder_dense",
+            index_name="placeholder_dense_index",
+            index_type="AUTOINDEX",
+            metric_type="IP"
+        )
 
         db.create_collection(
             collection_name="memory",
             schema=memory_schema,
+            index_params=memory_index_params,
         )
 
         # ====================================================
@@ -155,7 +165,8 @@ class SemanticStore:
             "text": memory.text,
             "image_caption": memory.image_caption or "",
             "image_path": memory.image_path or "",
-            "evidence_ids": json.dumps(memory.evidence_ids)
+            "evidence_ids": json.dumps(memory.evidence_ids),
+            "placeholder_dense": [0.0],
         }]
 
         self.log.append({
@@ -204,62 +215,117 @@ class SemanticStore:
 
         return id
 
-    def update(self, memory_id: str, updates: dict[str, Any]) -> None:
-        res = self.db.search(
-            collection_name="semantic",
-            anns_field="vector",
-            ids=[memory_id],
+    def update(self, memory_id: str, updates: dict[str, Any]) -> bool:
+        memory_id_int = int(memory_id)
+        current_rows = self.db.get(
+            collection_name="memory",
+            ids=[memory_id_int],
             limit=1,
-            search_params={"metric_type": "IP"}
         )
-        try:
-            current = res[0][0]
-        except:
+        if not current_rows:
             raise Exception("Memory_id does not exist!")
 
-        if "text" in updates:
-            text_content = self._get_memory_embed_text(updates["text"], current["image_caption"])
-            text_dense = self._embed_text(text_content)
-            self.db.upsert(
-                "semantic",
+        current = current_rows[0]
+        evidence_ids = json.loads(current.get("evidence_ids") or "[]")
+        new_evidence_ids = updates.get("evidence_ids")
+        if new_evidence_ids:
+            evidence_ids = self._merge_evidence_ids(evidence_ids, new_evidence_ids)
+
+        text = updates.get("text")
+        if text is None:
+            text = current.get("text") or ""
+        image_caption = updates.get("image_caption")
+        if image_caption is None:
+            image_caption = current.get("image_caption") or ""
+        image_path = updates.get("image_path")
+        if image_path is None:
+            image_path = current.get("image_path") or ""
+
+        updated = {
+            "id": memory_id_int,
+            "text": text,
+            "image_caption": image_caption,
+            "image_path": image_path,
+            "evidence_ids": json.dumps(evidence_ids),
+            "placeholder_dense": [0.0],
+        }
+
+        self.log.append({
+            "op": "update",
+            "id": memory_id_int,
+            "updates": updates,
+            "data": updated,
+        })
+
+        self.db.upsert(
+            collection_name="memory",
+            data=[updated],
+        )
+
+        self.db.delete("text_embs", [memory_id_int])
+        text_content = self._get_memory_embed_text(updated["text"], updated["image_caption"])
+        if text_content:
+            self.db.insert(
+                collection_name="text_embs",
                 data=[{
-                    "id": memory_id,
-                    "text": updates["text"],
-                    "text_dense": text_dense
-                }]
-            )
-        if "image_caption" in updates:
-            text_content = self._get_memory_embed_text(current["text"], updates["image_caption"])
-            text_dense = self._embed_text(text_content)
-            self.db.upsert(
-                "semantic",
-                data=[{
-                    "id": memory_id,
-                    "image_caption": updates["image_caption"],
-                    "text_dense": text_dense
-                }]
-            )
-        if "evidence_ids" in updates:
-            evidence_ids = current["evidence_ids"] + updates["evidence_ids"]
-            self.db.upsert(
-                "semantic",
-                data=[{
-                    "id": memory_id,
-                    "evidence_ids": evidence_ids
+                    "id": memory_id_int,
+                    "text": text_content,
+                    "text_dense": self._embed_text(text_content),
                 }]
             )
 
-    def delete(self, memory_id: str) -> dict[str, int]:
+        self.db.delete("image_embs", [memory_id_int])
+        if updated["image_path"]:
+            self.db.insert(
+                collection_name="image_embs",
+                data=[{
+                    "id": memory_id_int,
+                    "image_dense": self._embed_image(updated["image_path"]),
+                }]
+            )
+
+        return True
+
+    def delete(self, memory_id: str) -> bool:
+        memory_id_int = int(memory_id)
+        current_rows = self.db.get(
+            collection_name="memory",
+            ids=[memory_id_int],
+            limit=1,
+        )
+        if not current_rows:
+            return False
+
         self.db.delete(
             collection_name="memory",
-            ids=[int(memory_id)]
+            ids=[memory_id_int]
         )
         self.log.append({
             "op": "delete",
             "id": memory_id
         })
-        self.db.delete("text_embs", [int(memory_id)])
-        self.db.delete("image_embs", [int(memory_id)])
+        self.db.delete("text_embs", [memory_id_int])
+        self.db.delete("image_embs", [memory_id_int])
+        return True
+
+    def _merge_evidence_ids(
+        self,
+        current: list[list[int]],
+        incoming: list[list[int]],
+    ) -> list[list[int]]:
+        ranges = [list(x) for x in current + incoming if len(x) == 2]
+        if not ranges:
+            return []
+        ranges.sort(key=lambda x: (x[0], x[1]))
+
+        merged = [ranges[0]]
+        for start, end in ranges[1:]:
+            last = merged[-1]
+            if start <= last[1] + 1:
+                last[1] = max(last[1], end)
+            else:
+                merged.append([start, end])
+        return merged
 
     def hybrid_search(
         self,
@@ -343,14 +409,17 @@ class SemanticStore:
             for mem_id, score in hybrid_res
         ][:top_k]
 
-    def _get_memory_by_id(self, id: int | str) -> SemanticMemory:
-        id = int(id)
-        res = self.db.get(
+    def get_by_id(self, memory_id: int | str) -> Optional[SemanticMemory]:
+        memory_id = int(memory_id)
+        rows = self.db.get(
             collection_name="memory",
-            ids=[id], # a list of primary keys
+            ids=[memory_id], # a list of primary keys
             limit=1,
-        )[0]
+        )
+        if not rows:
+            return None
 
+        res = rows[0]
         return SemanticMemory(
             memory_id=res['id'],
             text=res['text'],
@@ -358,6 +427,12 @@ class SemanticStore:
             image_path=res['image_path'] if res['image_path'] else None,
             evidence_ids=json.loads(res['evidence_ids'])
         )
+
+    def _get_memory_by_id(self, id: int | str) -> SemanticMemory:
+        memory = self.get_by_id(id)
+        if memory is None:
+            raise IndexError(f"Memory {id} not found")
+        return memory
 
     def _rrf(
         self,

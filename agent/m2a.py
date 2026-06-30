@@ -66,7 +66,7 @@ class M2ASystem:
             llm=self.llm,
             image_manager=image_manager,
             update_memory=True,
-            config=config.chat_agent
+            config=self.config.chat_agent
         )
 
     def chat_once(
